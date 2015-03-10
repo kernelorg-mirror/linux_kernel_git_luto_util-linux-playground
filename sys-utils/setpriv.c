@@ -46,6 +46,13 @@
 # define PR_GET_NO_NEW_PRIVS 39
 #endif
 
+#ifndef PR_CAP_AMBIENT
+# define PR_CAP_AMBIENT		47
+#  define PR_CAP_AMBIENT_GET	1
+#  define PR_CAP_AMBIENT_RAISE	2
+#  define PR_CAP_AMBIENT_LOWER	3
+#endif
+
 #define SETPRIV_EXIT_PRIVERR 127	/* how we exit when we fail to set privs */
 
 /*
@@ -78,6 +85,7 @@ struct privctx {
 	/* caps */
 	const char *caps_to_inherit;
 	const char *bounding_set;
+	const char *ambient_caps;
 
 	/* securebits */
 	int securebits;
@@ -100,6 +108,7 @@ static void __attribute__((__noreturn__)) usage(FILE *out)
 	fputs(_(" -d, --dump               show current state (and do not exec anything)\n"), out);
 	fputs(_(" --nnp, --no-new-privs    disallow granting new privileges\n"), out);
 	fputs(_(" --inh-caps <caps,...>    set inheritable capabilities\n"), out);
+	fputs(_(" --ambient-caps <caps,..> set inheritable capabilities\n"), out);
 	fputs(_(" --bounding-set <caps>    set capability bounding set\n"), out);
 	fputs(_(" --ruid <uid>             set real uid\n"), out);
 	fputs(_(" --euid <uid>             set effective uid\n"), out);
@@ -149,13 +158,25 @@ static int real_cap_last_cap(void)
 	return ret;
 }
 
-/* Returns the number of capabilities printed. */
-static int print_caps(FILE *f, capng_type_t which)
+/* Returns the number of capabilities printed or -1 on error. */
+#define CAP_CAPNG 0
+#define CAP_AMBIENT 1
+static int print_caps(FILE *f, int which, capng_type_t capng_type)
 {
 	int i, n = 0, max = real_cap_last_cap();
 
 	for (i = 0; i <= max; i++) {
-		if (capng_have_capability(which, i)) {
+		int have_it;
+		if (which == CAP_CAPNG) {
+			have_it = capng_have_capability(capng_type, i);
+		} else {
+			long ret = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_GET, i,
+					 0, 0);
+			have_it = (ret == 1);
+			if (i == 0 && ret < 0)
+				return -1;
+		}
+		if (have_it) {
 			const char *name = capng_capability_to_name(i);
 			if (n)
 				fputc(',', f);
@@ -317,24 +338,32 @@ static void dump(int dumplevel)
 
 	if (2 <= dumplevel) {
 		printf(_("Effective capabilities: "));
-		if (print_caps(stdout, CAPNG_EFFECTIVE) == 0)
+		if (print_caps(stdout, CAP_CAPNG, CAPNG_EFFECTIVE) == 0)
 			printf(_("[none]"));
 		printf("\n");
 
 		printf(_("Permitted capabilities: "));
-		if (print_caps(stdout, CAPNG_PERMITTED) == 0)
+		if (print_caps(stdout, CAP_CAPNG, CAPNG_PERMITTED) == 0)
 			printf(_("[none]"));
 		printf("\n");
 	}
 
 	printf(_("Inheritable capabilities: "));
-	if (print_caps(stdout, CAPNG_INHERITABLE) == 0)
+	if (print_caps(stdout, CAP_CAPNG, CAPNG_INHERITABLE) == 0)
 		printf(_("[none]"));
 	printf("\n");
 
 	printf(_("Capability bounding set: "));
-	if (print_caps(stdout, CAPNG_BOUNDING_SET) == 0)
+	if (print_caps(stdout, CAP_CAPNG, CAPNG_BOUNDING_SET) == 0)
 		printf(_("[none]"));
+	printf("\n");
+
+	printf(_("Ambient capabilities: "));
+	x = print_caps(stdout, CAP_AMBIENT, CAPNG_BOUNDING_SET);
+	if (x == 0)
+		printf(_("[none]"));
+	else if (x < 0)
+		printf(_("[not supported]"));
 	printf("\n");
 
 	dump_securebits();
@@ -420,7 +449,21 @@ static void bump_cap(unsigned int cap)
 		capng_update(CAPNG_ADD, CAPNG_EFFECTIVE, cap);
 }
 
-static void do_caps(capng_type_t type, const char *caps)
+/* NB: this is awkward because you need to use inh_caps too. */
+static int update_ambient_cap(capng_act_t action, capng_type_t type,
+			      unsigned int cap)
+{
+	(void)type;  /* we ignore it */
+	long praction = (action == CAPNG_ADD ? PR_CAP_AMBIENT_RAISE :
+			 PR_CAP_AMBIENT_LOWER);
+	if (prctl(PR_CAP_AMBIENT, praction, cap, 0, 0) != 0)
+		err(SETPRIV_EXIT_PRIVERR,
+		    _("failed to change ambient capabilities"));
+	return 0;
+}
+
+static void do_caps(int (*update)(capng_act_t, capng_type_t, unsigned int),
+		    capng_type_t type, const char *caps)
 {
 	char *my_caps = xstrdup(caps);
 	char *c;
@@ -442,11 +485,11 @@ static void do_caps(capng_type_t type, const char *caps)
 				errx(SETPRIV_EXIT_PRIVERR,
 				     _("libcap-ng is too old for \"all\" caps"));
 			for (i = 0; i <= CAP_LAST_CAP; i++)
-				capng_update(action, type, i);
+				update(action, type, i);
 		} else {
 			int cap = capng_name_to_capability(c + 1);
 			if (0 <= cap)
-				capng_update(action, type, cap);
+				update(action, type, cap);
 			else
 				errx(EXIT_FAILURE,
 				     _("unknown capability \"%s\""), c + 1);
@@ -594,6 +637,7 @@ int main(int argc, char **argv)
 		KEEP_GROUPS,
 		GROUPS,
 		INHCAPS,
+		AMBCAPS,
 		LISTCAPS,
 		CAPBSET,
 		SECUREBITS,
@@ -606,6 +650,7 @@ int main(int argc, char **argv)
 		{"nnp", no_argument, 0, NNP},
 		{"no-new-privs", no_argument, 0, NNP},
 		{"inh-caps", required_argument, 0, INHCAPS},
+		{"ambient-caps", required_argument, 0, AMBCAPS},
 		{"list-caps", no_argument, 0, LISTCAPS},
 		{"ruid", required_argument, 0, RUID},
 		{"euid", required_argument, 0, EUID},
@@ -721,6 +766,12 @@ int main(int argc, char **argv)
 				     _("duplicate --inh-caps option"));
 			opts.caps_to_inherit = optarg;
 			break;
+		case AMBCAPS:
+			if (opts.ambient_caps)
+				errx(EXIT_FAILURE,
+				     _("duplicate --ambient-caps option"));
+			opts.ambient_caps = optarg;
+			break;
 		case CAPBSET:
 			if (opts.bounding_set)
 				errx(EXIT_FAILURE,
@@ -825,16 +876,20 @@ int main(int argc, char **argv)
 			err(SETPRIV_EXIT_PRIVERR, _("set process securebits failed"));
 
 	if (opts.bounding_set) {
-		do_caps(CAPNG_BOUNDING_SET, opts.bounding_set);
+		do_caps(capng_update, CAPNG_BOUNDING_SET, opts.bounding_set);
 		errno = EPERM;	/* capng doesn't set errno if we're missing CAP_SETPCAP */
 		if (capng_apply(CAPNG_SELECT_BOUNDS) != 0)
 			err(SETPRIV_EXIT_PRIVERR, _("apply bounding set"));
 	}
 
 	if (opts.caps_to_inherit) {
-		do_caps(CAPNG_INHERITABLE, opts.caps_to_inherit);
+		do_caps(capng_update, CAPNG_INHERITABLE, opts.caps_to_inherit);
 		if (capng_apply(CAPNG_SELECT_CAPS) != 0)
 			err(SETPRIV_EXIT_PRIVERR, _("apply capabilities"));
+	}
+
+	if (opts.ambient_caps) {
+		do_caps(update_ambient_cap, 0, opts.ambient_caps);
 	}
 
 	execvp(argv[optind], argv + optind);
